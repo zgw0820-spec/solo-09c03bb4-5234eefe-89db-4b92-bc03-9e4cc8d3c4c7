@@ -78,6 +78,11 @@ class JobQueue:
             self._items.clear()
             return items
 
+    def snapshot(self) -> list[Job]:
+        """Non-destructive, FIFO-ordered copy of the currently queued jobs."""
+        with self._cond:
+            return list(self._items)
+
     def get(self, timeout: float | None = None) -> Job | None:
         """Block until a job is available or the queue is closed."""
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -148,6 +153,10 @@ class JobService:
             if job.job_id in self._store:
                 raise ValueError(f"duplicate job_id {job.job_id!r}")
             self._store[job.job_id] = state
+            # Return a stable accepted snapshot: the worker may mark the live
+            # state RUNNING at any moment afterwards, but acceptance itself
+            # neither waits for nor observes card execution.
+            accepted = replace(state)
         job.on_done = self._on_job_done
         self.queue.append(job)
         logger.info(
@@ -156,7 +165,7 @@ class JobService:
             len(job.image_ids),
             ",".join(job.image_ids),
         )
-        return state
+        return accepted
 
     def get(self, job_id: str) -> JobState | None:
         # Return a snapshot so callers never observe a half-updated job while

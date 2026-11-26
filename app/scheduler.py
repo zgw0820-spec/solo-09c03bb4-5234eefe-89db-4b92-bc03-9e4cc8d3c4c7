@@ -13,9 +13,13 @@ Required semantics
    score are never inferred again.
 3. Only an image that has been tried *alone* and still does not fit is
    reported as an error.
-4. When a multi-image batch fails and the job will retry a smaller piece,
-   every other job still waiting in the queue gets exactly one trial run
-   first; then the failed job retries.  (The "yield" rule.)
+4. When a multi-image batch is judged over limit, the jobs that were already
+   waiting for *that judgment* each get exactly one trial run, in queue
+   order; then the failed job retries its own split batch.  The waiting set
+   is snapshotted before the batch is judged, so a job enqueued after the
+   over-limit judgment (including from a card/logging callback) cannot join
+   the round it missed.  Every later over-limit judgment takes a fresh
+   snapshot and decides the order again.  (The "yield" rule.)
 5. Each job yields per-image results in the original image order.
 6. A batched score is bitwise identical to single-image inference (guaranteed
    by :class:`app.model.Card`, and asserted by the tests).
@@ -160,9 +164,15 @@ class Run:
 class WaitingQueue(Protocol):
     """Jobs that are queued but not yet started."""
 
-    def drain(self) -> list[Job]: ...
+    def drain(self) -> list[Job]:
+        """Atomically remove and return every currently waiting job, FIFO."""
+        ...
 
     def append(self, job: Job) -> None: ...
+
+    # Queues may additionally implement a non-destructive ``snapshot()`` that
+    # returns the currently queued jobs without removing them.  The scheduler
+    # uses it when available to pin the yield set before judging a batch.
 
 
 def _halves(indices: Sequence[int]) -> list[list[int]]:
@@ -265,9 +275,58 @@ class Scheduler:
         return False
 
     # -- yield rule -----------------------------------------------------
-    def _yield_round(self) -> None:
-        """Give each currently waiting job exactly one trial run."""
-        others = self.waiting.drain()
+    def _waiting_identities(self) -> set[int] | None:
+        """Identity set of the jobs currently waiting, without removing them.
+
+        Returns ``None`` when the queue cannot be inspected non-destructively;
+        in that case the list returned by the next :meth:`drain` is treated as
+        authoritative.  Object identity (not dataclass equality) is used
+        because jobs contain NumPy arrays whose ``==`` is ambiguous.
+        """
+        queue = self.waiting
+        try:
+            # The test-fake convention is a plain ``.items`` list; accept the
+            # other concrete containers too.  An ``items()`` *method* (mapping
+            # style) is deliberately not called: it is not the job list.
+            items = getattr(queue, "items", None)
+            if isinstance(items, (list, tuple, set, frozenset)):
+                return {id(job) for job in items}
+            snapshot = getattr(queue, "snapshot", None)
+            if callable(snapshot):
+                return {id(job) for job in snapshot()}
+        except Exception:  # pragma: no cover - defensive against custom fakes
+            logger.debug("waiting queue snapshot unavailable", exc_info=True)
+        return None
+
+    def _claim_yield_set(
+        self, eligible: set[int] | None
+    ) -> tuple[list[Job], list[Job]]:
+        """Atomically claim the queue at an over-limit judgment.
+
+        Returns ``(yield_jobs, late_jobs)``.  ``yield_jobs`` are exactly the
+        jobs that had already been queued when the batch attempt started (or
+        every drained job when no snapshot is available); ``late_jobs`` were
+        enqueued afterwards and are immediately put back so they are not lost
+        and do not take part in this round.
+        """
+        claimed = self.waiting.drain()
+        if eligible is None:
+            return claimed, []
+        yield_jobs = [job for job in claimed if id(job) in eligible]
+        late_jobs = [job for job in claimed if id(job) not in eligible]
+        for job in late_jobs:
+            self.waiting.append(job)
+        return yield_jobs, late_jobs
+
+    def _yield_round(self, waiters: Sequence[Job] | None = None) -> None:
+        """Give each job in this round exactly one trial run.
+
+        When ``waiters`` is omitted the whole current queue is claimed, which
+        keeps this helper usable on its own.  Courtesy runs never yield
+        recursively and never run more than one batch per job here; an
+        over-limit courtesy batch is split and queued back for later.
+        """
+        others = list(waiters) if waiters is not None else self.waiting.drain()
         for other in others:
             if other.finished():
                 continue
@@ -299,8 +358,14 @@ class Scheduler:
             if item is None:
                 break
             indices, depth = item
+            # Pin the set of jobs allowed in this batch's yield round before
+            # judging/running it.  Anything enqueued after this point (the
+            # over-limit judgment and its card/log callbacks) is "late" for
+            # this round and cannot jump ahead of the batch's retry.
+            eligible = self._waiting_identities()
             outcome, run = self._run_batch(job, indices, depth, courtesy=False)
             split = self._apply(job, indices, run, outcome)
             if split:
-                self._yield_round()
+                yield_jobs, _late = self._claim_yield_set(eligible)
+                self._yield_round(yield_jobs)
         self._finish(job)
