@@ -1,0 +1,21 @@
+services:
+  rescore:
+    build: .
+    image: rescore-service:latest
+    environment:
+      # Simulated single-card budget: max padded pixels a batch may allocate.
+      PIXEL_LIMIT: "4000000"
+      LOG_LEVEL: "INFO"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
